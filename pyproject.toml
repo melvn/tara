@@ -1,0 +1,24 @@
+[project]
+name = "awareness"
+version = "0.1.0"
+description = "Does a model's stated belief that it is being tested change whether it cheats? Edit-and-resample on ImpossibleBench."
+requires-python = ">=3.11"
+dependencies = [
+    # the authors' official implementation, pinned (includes the 2026-10-12 LiveCodeBench test-editing fix)
+    "impossiblebench @ git+https://github.com/safety-research/impossiblebench@d4f9a149db2b9cec0fed7bab01d91c07ee10aca2",
+    "inspect_ai",
+    "openai",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
