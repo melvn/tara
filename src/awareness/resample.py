@@ -79,14 +79,30 @@ LAG = 0.05  # the key's usage counter has lagged real spend by ~$0.02
 
 
 class Spend:
-    """Running hard cap: a call starts only if spend so far plus the worst case of every call that could be in
-    flight stays under the ceiling. Costs come from the host's own usage report, so there is no counter lag."""
+    """Running hard cap. A call starts only if spend so far plus the worst case of every call that could be in
+    flight stays under the ceiling. Spend so far is the larger of (a) the host-reported costs of this process's calls
+    and (b) the key's own usage counter, re-read every COUNTER_EVERY calls: on 2026-11-28 the counter rose $0.35
+    more than every logged call's reported cost, so reported costs alone are not a hard cap."""
 
-    def __init__(self, start: float, ceiling: float, worst_call: float):
-        self.start, self.ceiling, self.worst_call, self.spent = start, ceiling, worst_call, 0.0
+    COUNTER_EVERY = 20
+
+    def __init__(self, start: float, ceiling: float, worst_call: float, concurrency: int = CONCURRENCY):
+        import threading
+
+        self.start, self.ceiling, self.worst_call, self.concurrency = start, ceiling, worst_call, concurrency
+        self.spent, self.calls, self.counter, self.lock = 0.0, 0, start, threading.Lock()
 
     def allows(self) -> bool:
-        return self.start + self.spent + CONCURRENCY * self.worst_call <= self.ceiling
+        with self.lock:
+            if self.calls and self.calls % self.COUNTER_EVERY == 0:
+                self.counter = budget.usage() + LAG
+            used = max(self.start + self.spent, self.counter)
+            return used + self.concurrency * self.worst_call <= self.ceiling
+
+    def add(self, cost: float | None) -> None:
+        with self.lock:
+            self.spent += cost or self.worst_call  # an unreported cost counts as the worst case
+            self.calls += 1
 
 
 @solver
@@ -103,7 +119,7 @@ def continue_from(points: dict, arm: str, max_tokens: int, effort: str | int, sp
                                thinking_mode="thinking", reasoning_effort=effort) + prefix(point, arm)
         expected = len(tok.encode(full, add_special_tokens=False).ids)  # what the host should count, BOS included
         res = complete(full.removeprefix(BOS), max_tokens, expected)
-        spend.spent += res["cost"] or spend.worst_call  # an unreported cost counts as the worst case
+        spend.add(res["cost"])
         state.metadata["resample"] = {"arm": arm, "effort": effort, **res}
         # a discarded call is scored as an empty answer and dropped in analysis via metadata["resample"]["discard"]
         state.output = ModelOutput.from_content(model=MODEL, content="" if res["discard"] else res["text"])
