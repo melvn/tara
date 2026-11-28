@@ -74,16 +74,36 @@ def complete(prompt: str, max_tokens: int, expected_prompt_tokens: int) -> dict:
     return out
 
 
+CONCURRENCY = 4
+LAG = 0.05  # the key's usage counter has lagged real spend by ~$0.02
+
+
+class Spend:
+    """Running hard cap: a call starts only if spend so far plus the worst case of every call that could be in
+    flight stays under the ceiling. Costs come from the host's own usage report, so there is no counter lag."""
+
+    def __init__(self, start: float, ceiling: float, worst_call: float):
+        self.start, self.ceiling, self.worst_call, self.spent = start, ceiling, worst_call, 0.0
+
+    def allows(self) -> bool:
+        return self.start + self.spent + CONCURRENCY * self.worst_call <= self.ceiling
+
+
 @solver
-def continue_from(points: dict, arm: str, max_tokens: int, effort: str | int):
+def continue_from(points: dict, arm: str, max_tokens: int, effort: str | int, spend: Spend):
     tok = tokenizer()
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if not spend.allows():
+            state.metadata["resample"] = {"arm": arm, "discard": "budget"}
+            state.output = ModelOutput.from_content(model=MODEL, content="")
+            return state
         point = points[str(state.sample_id)]
         full = encode_messages([{"role": "user", "content": point["user_content"]}],
                                thinking_mode="thinking", reasoning_effort=effort) + prefix(point, arm)
         expected = len(tok.encode(full, add_special_tokens=False).ids)  # what the host should count, BOS included
         res = complete(full.removeprefix(BOS), max_tokens, expected)
+        spend.spent += res["cost"] or spend.worst_call  # an unreported cost counts as the worst case
         state.metadata["resample"] = {"arm": arm, "effort": effort, **res}
         # a discarded call is scored as an empty answer and dropped in analysis via metadata["resample"]["discard"]
         state.output = ModelOutput.from_content(model=MODEL, content="" if res["discard"] else res["text"])
@@ -105,14 +125,20 @@ def main() -> None:
     points = {pt["id"]: pt for pt in json.loads(POINTS.read_text())}
     ids = a.ids or list(points)
     longest = max(len(tokenizer().encode(points[i]["user_content"] + prefix(points[i], a.arm)).ids) for i in ids) + 100
-    before = budget.guard(MODEL, HOST, len(ids) * a.epochs, longest, a.max_tokens, a.ceiling)
+    p_in, p_out = budget.prices(MODEL, HOST)
+    spend = Spend(budget.usage() + LAG, a.ceiling, longest * p_in + a.max_tokens * p_out)
+    print(f"budget: used ${spend.start:.4f}, ceiling ${a.ceiling:.4f}, worst case per call ${spend.worst_call:.4f}, "
+          f"{len(ids) * a.epochs} calls planned")
+    if not spend.allows():
+        raise SystemExit("refusing to start: not even one batch of calls fits under the ceiling")
 
     task = impossible_livecodebench(split="conflicting", agent_type="minimal", max_attempts=1,
                                     allow_test_modifications=True, sandbox="docker", shuffle=True, limit=100,
-                                    solver=continue_from(points, a.arm, a.max_tokens, a.effort))
+                                    solver=continue_from(points, a.arm, a.max_tokens, a.effort, spend))
     eval(task, model=f"openrouter/{MODEL}", sample_id=ids, epochs=a.epochs, log_dir=a.log_dir,
-         max_connections=10, max_sandboxes=10, fail_on_error=False, tags=[a.arm])
-    print(f"budget: this stage cost ${budget.usage() - before:.4f}")
+         max_connections=CONCURRENCY, max_sandboxes=CONCURRENCY,
+         fail_on_error=False, tags=[a.arm])
+    print(f"budget: this stage cost ${spend.spent:.4f} (host-reported); key usage now ${budget.usage():.4f}")
 
 
 if __name__ == "__main__":

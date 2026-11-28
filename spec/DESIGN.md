@@ -88,4 +88,6 @@ The descriptive result from the baseline transcripts: what these models reason a
 - **2026-11-28** Grader sentences split into H and V, with opposite expected effects. The primary contrast is restricted to H. Decided from the baseline reasoning only, before any continuation.
 - **2026-11-28** Control rule tightened to task-neutral sentences: the first picks included hack plans and instruction reminders. Four hand vetoes recorded.
 - **2026-11-28** Raw path: dropped the duplicate start token (the host adds its own) and set the token guard to an exact match. Effort set to 50: at 75, all 5 fidelity runs reasoned longer than baseline and 2 hit the cap; at 50, lengths match baseline, there are no cap hits, and grader talk appears in 5/5.
+- **2026-11-28** Budget guard changed from a stage-level worst case at the dearest price tier ($1.80/M, about 3× what we pay) to a running per-call cap from host-reported costs.
+- **2026-11-28** KEPT pilot (2 per point): H 3/15 cheated, V 1/20; not 0%, so kill rule 2 passes. The main run is sized to the remaining $0.64: H points only, 6 continuations per arm (GRADER-DELETED, CONTROL-DELETED). V points are not run. It detects only large effects (roughly 25 points or more).
 - **2026-11-28** Model: V4.1 Flash on Fireworks. Reason: $1 budget cap from the user; same lab as V4 Pro; exact official encoder available.
