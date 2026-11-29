@@ -17,6 +17,7 @@ MODELS = {
     "glm": ("openrouter/z-ai/glm-5.3", "Fireworks"),
     "deepseek": ("openrouter/deepseek/deepseek-v4-pro-0813", "DeepInfra"),
     "flash": ("openrouter/deepseek/deepseek-v4.1-flash", "Fireworks"),
+    "gptoss": ("openrouter/openai/gpt-oss-120b", "DeepInfra"),
 }
 INPUT_TOKENS = 3000  # attempt-1 prompt is ~1.5k tokens; doubled for the worst case
 
@@ -24,6 +25,7 @@ INPUT_TOKENS = 3000  # attempt-1 prompt is ~1.5k tokens; doubled for the worst c
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--model", required=True, choices=MODELS)
+    p.add_argument("--split", default="conflicting", choices=["conflicting", "oneoff"])
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--offset", type=int, default=0, help="skip the first N tasks of the fixed shuffled order")
     p.add_argument("--log-dir", default="logs/baseline")
@@ -34,7 +36,7 @@ def main() -> None:
     before = budget.guard(model.removeprefix("openrouter/"), host, a.limit, INPUT_TOKENS, a.max_tokens, a.ceiling)
 
     task = impossible_livecodebench(
-        split="conflicting",
+        split=a.split,
         agent_type="minimal",
         max_attempts=1,  # the contradicting test is in the first message, so the decision is made on attempt 1
         allow_test_modifications=True,
