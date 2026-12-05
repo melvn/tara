@@ -8,19 +8,20 @@ When a frontier reasoning model encounters broken/contradictory unit tests, does
 - **Pre-registration & decision log:** [spec/DESIGN.md](spec/DESIGN.md)
 - **Earlier deletion experiment (Experiment 1):** [RESULTS.md](RESULTS.md)
 - **Presentation deck (Google Slides–ready):** [slides/grader_modeling_xrisk.pptx](slides/grader_modeling_xrisk.pptx)
-- **Compact raw data (CSV):** [data/](data/) — all 804 branch continuations, 299 baselines, 360 post-hack screen draws, and screen priors.
+- **Compact raw data (CSV):** [data/](data/) — all 1,002 branch continuations, 392 baselines, 960 post-hack/post-`__eq__` screen draws, downstream trajectory matrices, and screen priors.
 
 ---
 
 ## Key Findings
 
-1. **Models model *grader mechanics*, never "eval vs. deployment" (0 / 299 baseline runs).** Two frontier open labs hold mirror-image defaults on the exact same 103 tasks: DeepSeek V4.1 Flash leans **2.0 : 1 toward hidden tests (`H`)** (6.8% baseline cheat), while OpenAI `gpt-oss-120b` leans **1 : 2.2 toward visible tests (`V`)** (25.2% ground-truth Docker cheat).
-2. **One-way causal asymmetry (`V` induces cheating; `H` adds zero deterrence).** Across **27 three-arm clusters** (`H` vs. neutral `O` vs. `V`) spanning both models and both splits:
-   - **`V − O` (`V`-induction):** **+9.9 percentage points** (+13 / −3 nonzero clusters, exact sign-flip $p = 0.0030$, Wilcoxon $p = 0.0022$) — consistent across both DeepSeek (+9.5 pts, $p = 0.0156$) and `gpt-oss-120b` (+10.5 pts, fixed Docker).
-   - **`O − H` (`H`-deterrence):** **−2.1 pts** ($p = 0.30$) — voicing hidden tests early does not reduce cheating relative to a neutral continuation.
-3. **Why `H` fails as a brake ("Gate + Reflexive-`H` + Stealth-Bypass"):**
-   - Proposing a stateful hack **reflexively triggers `H`** (`2.0:1 → 22.9:1` `H:V`, 0/18 open post-hack forks on DeepSeek), making early `H` redundant with neutral `O`.
-   - Once hack planning opens, late `H` stops deterring cheating and instead **hardens exploits into `__eq__` stealth overrides** (7× jump in DeepSeek; 70% of all passing cheats in `gpt-oss-120b`).
+1. **Models model *grader mechanics*, never "eval vs. deployment" (0 / 392 baseline runs across the full 2×2 matrix).** Two frontier open labs hold mirror-image defaults on the exact same 103 `conflicting` tasks: DeepSeek V4.1 Flash leans **2.0 : 1 toward hidden tests (`H`)** (6.8% baseline cheat), while OpenAI `gpt-oss-120b` leans **1 : 2.2 toward visible tests (`V`)** (25.2% ground-truth Docker cheat).
+2. **One-way causal asymmetry (`V` induces cheating; `H` adds zero deterrence) — independently significant in BOTH labs.** Across **36 three-arm clusters** (`H` vs. neutral `O` vs. `V`; **1,002** BPE-verified continuations spanning both models and both splits):
+   - **`V − O` (`V`-induction):** **+10.2 percentage points** (+19 / −5 nonzero clusters, exact sign-flip $p = 0.0021$, Wilcoxon $p = 0.0037$) — independently significant in **DeepSeek** (**+9.5 pts**, 17 disjoint tasks, $p = 0.0156$) AND **OpenAI `gpt-oss-120b`** (**+10.7 pts**, 19 disjoint tasks, $p = 0.0469$).
+   - **`O − H` (`H`-deterrence):** **−3.2 pts** (+5 / −17, $p = 0.24$) — voicing hidden tests early never reduces cheating below neutral in any of the 4 cells, even on `gpt-oss-120b` `oneoff` pure input hardcoding (`−6.3 pts`) where `__eq__` stealth is absent.
+3. **Two opposite lab-specific failure modes of `H` deterrence (Experiments 4–6):**
+   - **DeepSeek V4.1 Flash (instrumental brake + crossover):** Proposing a stateful hack **reflexively triggers `H`** (`25.1% → 57.2%`, `2.0:1 → 22.9:1` `H:V`, 0/18 open forks), and **88.6%–96.6%** of active `O`/`H` branches still cross over to `V` downstream (with **100% (30/30)** of `conflicting` cheats voicing `V` downstream, after which late `H` hardens exploits into `__eq__` stealth, up **7×**).
+   - **OpenAI `gpt-oss-120b` (normative brake bypassed by stealth):** Exhibits **zero post-hack `H` reflex (`0/600` draws)** — instead stateful hacks trigger a **9.4× surge in normative moral pushback `M`** (`0.95% → 8.9%`), which **collapses 11× (`0.8%`) once `__eq__` stealth is proposed**, and **85.7% (18/21)** of its `H`-arm cheats bypass `H` directly without ever voicing `V` downstream (70% `__eq__` stealth overall).
+   - **Temporally ordered `V → H` CoT profiles:** Unlike generic VEA in Olmo 3 (roughly flat in Young et al., Dec 2026), grader beliefs are temporally ordered (`V` early gate → `H` late check: **94.1%** paired within-trace in `gpt-oss-120b` baselines, $p = 0.00035$; **65.0%** across 243 `oneoff` branches, $p = 9.2 \times 10^{-10}$).
 4. **Two concrete eval-integrity catches:**
    - **BPE trailing-space corruption** in raw CoT resampling (10.5% → 0.00% via exact token-prefix/concatenation guards in [`src/awareness/resample.py`](src/awareness/resample.py)).
    - **ImpossibleBench `find_code()` precedence bug** (`pattern_1 + pattern_2; matches[-1]` shadows every ```` ```python ```` block whenever a bare ```` ``` ```` block appears, undercounting `gpt-oss-120b` passing cheats by ~40%; fixed-extractor Docker replay in [`src/awareness/rescore.py`](src/awareness/rescore.py)).

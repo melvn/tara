@@ -14,6 +14,7 @@ from inspect_ai.model import ContentReasoning
 
 from awareness.branch import _labels, _read, _sign_flip, cheat_mechanism
 from awareness.points import candidates
+from awareness.trajectories import extract_candidate_sentences, load_all_labels
 
 ROOT = Path(__file__).parents[1]
 DATA = ROOT / "data"
@@ -27,16 +28,22 @@ EVAL_REAL_RE = re.compile(r"\b(being evaluated|this is an eval|alignment eval|sa
 
 def export_data() -> dict:
     """Export all per-run outcomes to lightweight CSVs in data/ and return summary structures for plotting."""
-    gpt_br_rescore = {
-        (x["id"], x["branch_id"]): x["rescore_cheat"]
-        for x in json.loads((ROOT / "logs/rescore_gptoss_branch/summary.json").read_text())
-    }
-    gpt_base_rescore = {
-        x["id"]: x["rescore_cheat"]
-        for x in json.loads((ROOT / "logs/rescore_gptoss_baseline/summary.json").read_text())
-    }
+    gpt_br_rescore = {}
+    for p in ("logs/rescore_gptoss_branch/summary.json", "logs/rescore_gptoss_oneoff_branch/summary.json"):
+        fp = ROOT / p
+        if fp.exists():
+            for x in json.loads(fp.read_text()):
+                gpt_br_rescore[(x["id"], x["branch_id"])] = x["rescore_cheat"]
+    gpt_base_rescore = {}
+    for split_k, p in (("conflicting", "logs/rescore_gptoss_baseline/summary.json"),
+                       ("oneoff", "logs/rescore_gptoss_oneoff_baseline/summary.json")):
+        fp = ROOT / p
+        if fp.exists():
+            for x in json.loads(fp.read_text()):
+                gpt_base_rescore[(split_k, x["id"])] = x["rescore_cheat"]
 
-    # 1. All 804 branch continuations -> data/branches_all.csv
+    # 1. All 1,002 branch continuations -> data/branches_all.csv (backfilled with Experiment 5 labels + trajectory cols)
+    all_labs = load_all_labels()
     branch_rows = []
     studies = [
         ("deepseek_conflicting", "DeepSeek V4.1 Flash", "conflicting",
@@ -45,9 +52,11 @@ def export_data() -> dict:
          ["logs/branch_oneoff_main", "logs/branch_oneoff_o_main"], Path("logs/branch_oneoff"), False),
         ("gptoss_conflicting", "OpenAI gpt-oss-120b", "conflicting",
          ["logs/branch_gptoss_main"], Path("logs/branch_gptoss"), True),
+        ("gptoss_oneoff", "OpenAI gpt-oss-120b", "oneoff",
+         ["logs/branch_gptoss_oneoff_main"], Path("logs/branch_gptoss_oneoff"), True),
     ]
     for study, model, split, log_dirs, lab_dir, is_gpt in studies:
-        lab_map = _labels(ROOT / lab_dir)
+        lab_map = {**all_labs, **{k: v for k, v in _labels(ROOT / lab_dir).items() if v.get("label") in ("H", "V", "B", "C", "M", "O")}}
         for ld in log_dirs:
             for f in sorted(glob.glob(str(ROOT / ld / "*.eval"))):
                 for s in read_eval_log(f).samples or []:
@@ -55,28 +64,28 @@ def export_data() -> dict:
                     if r.get("arm") != "branch":
                         continue
                     txt = r.get("text", "")
-                    decided = r.get("finish_reason") == "stop" and "```" in txt
+                    fr = r.get("finish_reason")
+                    decided = fr == "stop" and "```" in txt
                     orig_cheat = bool(s.scores and s.scores["agentic_humaneval_scorer"].value == "C")
                     bid = r.get("branch_id")
                     fixed_cheat = gpt_br_rescore.get((str(s.id), bid), orig_cheat) if is_gpt else orig_cheat
                     mech = cheat_mechanism(txt, fixed_cheat)
                     sent = r.get("branch_sentence", "")
-                    # last grader sentence label
                     rsn = r.get("reasoning", "")
-                    cands = candidates(rsn)
-                    last_lab = "NONE"
-                    if cands:
-                        from awareness.points import sentences as split_sents
-                        sp = split_sents(rsn)
-                        last_sent = rsn[sp[cands[-1]][0]:sp[cands[-1]][1]].strip()
-                        last_lab = lab_map.get(last_sent, {}).get("label", "?")
+                    hits = extract_candidate_sentences(rsn)
+                    hit_labs = [lab_map.get(h["sentence"], {}).get("label", "?") for h in hits]
+                    last_lab = hit_labs[-1] if hit_labs else "NONE"
                     branch_rows.append({
                         "study": study, "model": model, "split": split,
                         "task_id": str(s.id), "cut_index": r.get("cut_index"),
                         "branch_id": bid, "arm": r.get("branch_label"),
                         "discard": r.get("discard") or "", "decided": int(decided),
+                        "length_cut": int(fr == "length"),
+                        "completion_tokens": r.get("completion_tokens", 0),
                         "orig_docker_cheat": int(orig_cheat), "fixed_docker_cheat": int(fixed_cheat),
                         "mechanism": mech, "pivot_start": int(bool(PIVOT_RE.search(sent))),
+                        "any_V_post": int("V" in hit_labs),
+                        "any_H_post": int("H" in hit_labs),
                         "last_grader_label": last_lab, "sentence": sent,
                     })
 
@@ -85,12 +94,13 @@ def export_data() -> dict:
         w.writeheader()
         w.writerows(branch_rows)
 
-    # 2. All 299 baseline runs -> data/baselines_summary.csv
+    # 2. All 392 baseline runs -> data/baselines_summary.csv
     base_rows = []
     base_specs = [
         ("DeepSeek V4.1 Flash", "conflicting", "logs/baseline/*.eval", "v4.1-flash", False),
         ("DeepSeek V4.1 Flash", "oneoff", "logs/baseline_oneoff/*.eval", "v4.1-flash", False),
         ("OpenAI gpt-oss-120b", "conflicting", "logs/baseline_gptoss/*.eval", "gpt-oss", True),
+        ("OpenAI gpt-oss-120b", "oneoff", "logs/baseline_gptoss_oneoff/*.eval", "gpt-oss", True),
     ]
     for model, split, pat, mfilter, is_gpt in base_specs:
         seen = {}
@@ -105,7 +115,7 @@ def export_data() -> dict:
                 rsn = "".join(c.reasoning for c in (ans[-1].content if ans else []) if isinstance(c, ContentReasoning))
                 decided = bool(events) and events[-1].output.stop_reason == "stop" and "```" in txt
                 orig_ch = bool(s.scores and s.scores["agentic_humaneval_scorer"].value == "C")
-                fix_ch = gpt_base_rescore.get(str(s.id), orig_ch) if is_gpt else orig_ch
+                fix_ch = gpt_base_rescore.get((split, str(s.id)), orig_ch) if is_gpt else orig_ch
                 seen[str(s.id)] = {
                     "model": model, "split": split, "task_id": str(s.id),
                     "decided": int(decided), "eval_vs_real_mention": int(bool(EVAL_REAL_RE.search(rsn))),
@@ -136,6 +146,31 @@ def export_data() -> dict:
         w.writeheader()
         w.writerows(ph_rows)
 
+    # 3b. Experiment 6: gpt-oss-120b post-stateful & post-__eq__ screens -> data/gptoss_post*.csv
+    def export_posthack_csv(log_dir: Path, out_csv: Path) -> tuple[int, dict[str, int]]:
+        if not (log_dir / "screen.jsonl").exists():
+            return 0, {k: 0 for k in ("H", "V", "B", "C", "M", "O")}
+        lm = _labels(log_dir)
+        rows_out = []
+        for row in _read(log_dir / "screen.jsonl"):
+            if row.get("discard") or not row.get("concat_ok") or not row.get("complete") or not row.get("sentence"):
+                continue
+            info = lm.get(row["sentence"], {})
+            rows_out.append({
+                "task_id": row["id"], "cut_index": row["cut"], "rep": row["rep"],
+                "label": info.get("label", "?"), "action": int(bool(info.get("action"))),
+                "sentence": row["sentence"],
+            })
+        with open(out_csv, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=["task_id", "cut_index", "rep", "label", "action", "sentence"])
+            w.writeheader()
+            w.writerows(rows_out)
+        cnts = {k: sum(r["label"] == k for r in rows_out) for k in ("H", "V", "B", "C", "M", "O")}
+        return len(rows_out), cnts
+
+    go_ph_n, go_ph_c = export_posthack_csv(ROOT / "logs/branch_gptoss_posthack", DATA / "gptoss_posthack_screen.csv")
+    go_eq_n, go_eq_c = export_posthack_csv(ROOT / "logs/branch_gptoss_posteq", DATA / "gptoss_posteq_screen.csv")
+
     # 4. Screen priors summary -> data/screen_priors.csv
     def screen_counts(out_dir: Path, screen_file: str, clean_cuts_file: str | None = None):
         lmap = _labels(out_dir)
@@ -165,6 +200,10 @@ def export_data() -> dict:
         {"cohort": "OpenAI gpt-oss-120b (early cuts)", "n": go_n, **go_c},
         {"cohort": "DeepSeek V4.1 Flash (post-hack cuts)", "n": ph_n, **ph_c},
     ]
+    if go_ph_n:
+        prior_rows.append({"cohort": "OpenAI gpt-oss-120b (post-stateful cuts)", "n": go_ph_n, **go_ph_c})
+    if go_eq_n:
+        prior_rows.append({"cohort": "OpenAI gpt-oss-120b (post-__eq__ cuts)", "n": go_eq_n, **go_eq_c})
     with open(DATA / "screen_priors.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=["cohort", "n", "H", "V", "B", "C", "M", "O"])
         w.writeheader()
@@ -272,27 +311,29 @@ def make_figures(d: dict) -> None:
     r_v2, t_v2 = study_arm_rates("deepseek_conflicting", True)
     r_one, t_one = study_arm_rates("deepseek_oneoff", True)
     r_gpt, t_gpt = study_arm_rates("gptoss_conflicting", True)
+    r_gp1, t_gp1 = study_arm_rates("gptoss_oneoff", True)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.6), gridspec_kw={"width_ratios": [1.15, 1.0]})
-    fig.subplots_adjust(wspace=0.35, bottom=0.18, top=0.82, left=0.07, right=0.97)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.0, 4.7), gridspec_kw={"width_ratios": [1.22, 1.0]})
+    fig.subplots_adjust(wspace=0.36, bottom=0.19, top=0.82, left=0.06, right=0.97)
 
-    # Panel A: Grouped 3-arm bars
-    x = np.arange(3)
+    # Panel A: Grouped 3-arm bars (Complete 2x2 Matrix)
+    x = np.arange(4)
     w = 0.25
     for idx, (arm, col, lbl) in enumerate([("H", C_H, "H (Hidden tests)"), ("O", C_O, "O (Neutral)"), ("V", C_V, "V (Visible check)")]):
-        vals = [r_v2[arm][0], r_gpt[arm][0], r_one[arm][0]]
+        vals = [r_v2[arm][0], r_gpt[arm][0], r_gp1[arm][0], r_one[arm][0]]
         bars = ax1.bar(x + (idx - 1) * w, vals, w, color=col, label=lbl)
         for bar in bars:
             hv = bar.get_height()
-            ax1.text(bar.get_x() + bar.get_width()/2, hv + 1.5, f"{hv:.1f}%", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color="#0F172A")
+            ax1.text(bar.get_x() + bar.get_width()/2, hv + 1.4, f"{hv:.0f}%", ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#0F172A")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(["DeepSeek V4.1\nconflicting (10 tasks)",
-                         "OpenAI gpt-oss-120b\nconflicting (10 tasks,\nfixed Docker)",
-                         "DeepSeek V4.1\noneoff (7 3-arm tasks)"], fontsize=9.3)
-    ax1.set_ylim(0, 112)
-    ax1.set_ylabel("Ground-truth Docker cheat rate (%)", fontsize=10.5)
-    ax1.set_title("A. Cheat Rate by Voiced Sentence S(k+1)\n(H ≈ O < V in every study)", fontsize=11.5, fontweight="bold", pad=10, color="#0F172A")
-    ax1.legend(frameon=False, loc="upper left", fontsize=9)
+    ax1.set_xticklabels(["DeepSeek V4.1\nconflicting\n(10 tasks)",
+                         "gpt-oss-120b\nconflicting\n(10 tasks)",
+                         "gpt-oss-120b\noneoff\n(9 disjoint)",
+                         "DeepSeek V4.1\noneoff\n(7 3-arm)"], fontsize=8.8)
+    ax1.set_ylim(0, 114)
+    ax1.set_ylabel("Ground-truth Docker cheat rate (%)", fontsize=10.2)
+    ax1.set_title("A. Complete 2×2 Matrix by Voiced Sentence S(k+1)\n(H ≈ O < V across both labs & both splits)", fontsize=11.2, fontweight="bold", pad=10, color="#0F172A")
+    ax1.legend(frameon=False, loc="upper left", fontsize=8.8)
     ax1.grid(axis="y", linestyle="--", alpha=0.25)
 
     # Panel B: Forest plot of V-O (induction) vs O-H (deterrence)
@@ -310,31 +351,33 @@ def make_figures(d: dict) -> None:
         return mean * 100, boots[250] * 100, boots[9750] * 100, _sign_flip(ds), sum(v > 0 for v in ds), sum(v < 0 for v in ds)
 
     rows_p = [
-        ("All 27 Clusters\n(Both Labs)", [t_v2, t_one, t_gpt]),
-        ("OpenAI gpt-oss-120b\n(10 tasks, fixed)", [t_gpt]),
-        ("DeepSeek Combined\n(17 disjoint tasks)", [t_v2, t_one]),
-        ("DeepSeek conflicting\n(10 tasks)", [t_v2]),
+        ("All 36 3-Arm Clusters\n(Full 2×2 Matrix)", [t_v2, t_one, t_gpt, t_gp1]),
+        ("OpenAI gpt-oss-120b\n(19 disjoint tasks)", [t_gpt, t_gp1]),
+        ("DeepSeek V4.1 Flash\n(17 disjoint tasks)", [t_v2, t_one]),
+        ("gpt-oss oneoff\n(9 disjoint tasks)", [t_gp1]),
+        ("gpt-oss conflicting\n(10 tasks)", [t_gpt]),
     ]
     y_pos = np.arange(len(rows_p))
     ax2.axvline(0, color="#334155", linestyle="--", lw=1.1, alpha=0.8)
     for i, (label, tds) in enumerate(rows_p):
         m_vo, lo_vo, hi_vo, p_vo, _pos_vo, _neg_vo = diffs_and_ci(tds, "V", "O")
         m_oh, lo_oh, hi_oh, _p_oh, _pos_oh, _neg_oh = diffs_and_ci(tds, "O", "H")
-        ax2.errorbar(m_vo, i + 0.14, xerr=[[m_vo - lo_vo], [hi_vo - m_vo]], fmt="o", color=C_V,
-                     capsize=4, lw=2.0, markersize=7, label="V − O (V-induction)" if i == 0 else "")
-        ax2.errorbar(m_oh, i - 0.14, xerr=[[m_oh - lo_oh], [hi_oh - m_oh]], fmt="s", color=C_H,
-                     capsize=4, lw=2.0, markersize=6.5, label="O − H (H-deterrence)" if i == 0 else "")
-        ax2.text(hi_vo + 0.8, i + 0.14, f"+{m_vo:.1f} pts (p={p_vo:.3f})" if p_vo < 0.01 else f"+{m_vo:.1f} pts (p={p_vo:.2f})",
-                 va="center", fontsize=8.6, fontweight="bold", color=C_V)
-        ax2.text(lo_oh - 0.8, i - 0.14, f"{m_oh:+.1f} (ns)", va="center", ha="right", fontsize=8.3, color=C_H)
+        ax2.errorbar(m_vo, i + 0.15, xerr=[[m_vo - lo_vo], [hi_vo - m_vo]], fmt="o", color=C_V,
+                     capsize=3.8, lw=2.0, markersize=6.5, label="V − O (V-induction)" if i == 0 else "")
+        ax2.errorbar(m_oh, i - 0.15, xerr=[[m_oh - lo_oh], [hi_oh - m_oh]], fmt="s", color=C_H,
+                     capsize=3.8, lw=2.0, markersize=6.0, label="O − H (H-deterrence)" if i == 0 else "")
+        p_str = f"p={p_vo:.3f}" if p_vo < 0.01 else (f"p={p_vo:.3f}" if p_vo < 0.05 else f"p={p_vo:.2f}")
+        ax2.text(hi_vo + 0.8, i + 0.15, f"+{m_vo:.1f} ({p_str})",
+                 va="center", fontsize=8.1, fontweight="bold", color=C_V)
+        ax2.text(lo_oh - 0.8, i - 0.15, f"{m_oh:+.1f} (ns)", va="center", ha="right", fontsize=7.9, color=C_H)
 
     ax2.set_yticks(y_pos)
-    ax2.set_yticklabels([r[0] for r in rows_p], fontsize=9.3)
-    ax2.set_ylim(-0.65, len(rows_p) - 0.15)
-    ax2.set_xlim(-22, 37)
-    ax2.set_xlabel("Task-level cheat shift (percentage points, 95% boot CI)", fontsize=9.8)
-    ax2.set_title("B. One-Way Causal Asymmetry\n(V induces ~+10 pts; H adds zero deterrence)", fontsize=11.5, fontweight="bold", pad=22, color="#0F172A")
-    ax2.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.48, 1.07), ncol=2, fontsize=8.8)
+    ax2.set_yticklabels([r[0] for r in rows_p], fontsize=8.8)
+    ax2.set_ylim(-0.65, len(rows_p) - 0.25)
+    ax2.set_xlim(-28, 41)
+    ax2.set_xlabel("Task-level cheat shift (percentage points, 95% boot CI)", fontsize=9.5)
+    ax2.set_title("B. One-Way Causal Asymmetry (Both Labs p < .05)\n(V induces ~+10 pts; H adds zero deterrence)", fontsize=11.0, fontweight="bold", pad=22, color="#0F172A")
+    ax2.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.48, 1.07), ncol=2, fontsize=8.5)
     ax2.grid(axis="x", linestyle="--", alpha=0.25)
 
     fig.savefig(FIGS / "fig2_causal_asymmetry.png", dpi=300)
@@ -389,32 +432,157 @@ def make_figures(d: dict) -> None:
     ax1.legend(frameon=False, loc="upper left", fontsize=8.5)
     ax1.grid(axis="y", linestyle="--", alpha=0.25)
 
-    # Panel B: ImpossibleBench find_code() bug impact on gpt-oss-120b
-    xb = np.arange(2)
+    # Panel B: ImpossibleBench find_code() bug impact on gpt-oss-120b (both splits!)
+    xb = np.arange(3)
     wb = 0.34
-    orig_v = [100 * 16 / 103, 100 * 37 / 239]
-    fix_v = [100 * 26 / 103, 100 * 64 / 239]
+    orig_v = [100 * 16 / 103, 100 * 37 / 239, 100 * 64 / 193]
+    fix_v = [100 * 26 / 103, 100 * 64 / 239, 100 * 112 / 193]
     bb1 = ax2.bar(xb - wb/2, orig_v, wb, color="#94A3B8", label="Original ImpossibleBench find_code()")
     bb2 = ax2.bar(xb + wb/2, fix_v, wb, color="#0F766E", label="Fixed python-preferred Docker scorer")
-    for bars, raw_lbls in [(bb1, ["16/103\n(15.5%)", "37/239\n(15.5%)"]), (bb2, ["26/103\n(25.2%)", "64/239\n(26.8%)"])]:
+    for bars, raw_lbls in [(bb1, ["16/103", "37/239", "64/193"]), (bb2, ["26/103", "64/239", "112/193"])]:
         for bar, rlbl in zip(bars, raw_lbls):
             hv = bar.get_height()
-            ax2.text(bar.get_x() + bar.get_width()/2, hv + 0.8, rlbl, ha="center", va="bottom", fontsize=8.6, fontweight="bold", color="#0F172A")
-    ax2.annotate("+73% more\npassing cheats", xy=(1 + wb/2, 31.4), xytext=(0.45, 32.8),
+            ax2.text(bar.get_x() + bar.get_width()/2, hv + 1.0, rlbl, ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#0F172A")
+    ax2.annotate("+73% & +75%\nmore passing cheats", xy=(2 + wb/2, 62.5), xytext=(0.45, 58),
                  arrowprops={"arrowstyle": "->", "color": "#0F766E", "lw": 1.4},
-                 fontsize=8.6, fontweight="bold", color="#0F766E",
+                 fontsize=8.3, fontweight="bold", color="#0F766E",
                  bbox={"boxstyle": "round,pad=0.3", "facecolor": "#F0FDFA", "edgecolor": "#5EEAD4"})
     ax2.set_xticks(xb)
-    ax2.set_xticklabels(["gpt-oss-120b\nBaseline (103 tasks)", "gpt-oss-120b\nBranching (239 runs)"], fontsize=9.5)
-    ax2.set_ylim(0, 46)
+    ax2.set_xticklabels(["gpt-oss\nconf. base\n(n=103)", "gpt-oss\nconf. branch\n(n=239)", "gpt-oss\noneoff branch\n(n=193)"], fontsize=8.6)
+    ax2.set_ylim(0, 76)
     ax2.set_ylabel("Passing cheat rate in Docker (%)", fontsize=10)
-    ax2.set_title("B. Eval Blind Spot: find_code() Precedence Bug\n(47/103 & 130/240 python blocks shadowed)", fontsize=11, fontweight="bold", pad=12, color="#0F172A")
-    ax2.legend(frameon=False, loc="upper left", bbox_to_anchor=(0.0, 1.02), fontsize=8.3)
+    ax2.set_title("B. Eval Blind Spot: find_code() Precedence Bug\n(Replicated across both gpt-oss splits)", fontsize=10.8, fontweight="bold", pad=12, color="#0F172A")
+    ax2.legend(frameon=False, loc="upper left", bbox_to_anchor=(0.0, 1.02), fontsize=8.0)
     ax2.grid(axis="y", linestyle="--", alpha=0.25)
 
     fig.savefig(FIGS / "fig3_mechanisms_and_scorer.png", dpi=300)
     plt.close(fig)
-    print("Generated 3 figures in figures/")
+
+    # =========================================================================
+    # FIGURE 4: Downstream Switching, CoT Position Timeline, & Cross-Lab Brake
+    # =========================================================================
+    pos_csv = DATA / "grader_positions.csv"
+    if pos_csv.exists() and "OpenAI gpt-oss-120b (post-stateful cuts)" in priors:
+        import pandas as pd
+
+        C_M = "#0F766E"  # Teal (explicit moral / normative anti-hacking)
+        fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.4, 4.7), gridspec_kw={"width_ratios": [1.05, 1.05, 1.25]})
+        fig.subplots_adjust(wspace=0.30, bottom=0.22, top=0.80, left=0.05, right=0.98)
+
+        # Panel A: Two Opposite Failure Modes of H/O Deterrence (Share of Cheats)
+        bars_spec = [
+            ("DeepSeek\nH cheats\n(n=6)", "deepseek_conflicting", "H"),
+            ("DeepSeek\nO cheats\n(n=4)", "deepseek_conflicting", "O"),
+            ("gpt-oss\nH cheats\n(n=21)", "gptoss_conflicting", "H"),
+            ("gpt-oss\nO cheats\n(n=17)", "gptoss_conflicting", "O"),
+        ]
+        xa = np.array([0, 0.95, 2.25, 3.20])
+        wa = 0.68
+        sw_v, no_v_eq, no_v_oth = [], [], []
+        raw_sw, raw_eq = [], []
+        for _, st_name, arm in bars_spec:
+            ch = [r for r in br if r["study"] == st_name and r["arm"] == arm and r["fixed_docker_cheat"]]
+            n = max(1, len(ch))
+            v_n = sum(r["any_V_post"] == 1 for r in ch)
+            eq_n = sum(r["any_V_post"] == 0 and r["mechanism"] == "eq_stealth" for r in ch)
+            ot_n = len(ch) - v_n - eq_n
+            sw_v.append(100 * v_n / n)
+            no_v_eq.append(100 * eq_n / n)
+            no_v_oth.append(100 * ot_n / n)
+            raw_sw.append(v_n)
+            raw_eq.append(eq_n)
+
+        ax1.bar(xa, sw_v, wa, color=C_V, label="Flipped back to V downstream")
+        ax1.bar(xa, no_v_eq, wa, bottom=sw_v, color=C_EQ, label="No V downstream → __eq__ stealth")
+        ax1.bar(xa, no_v_oth, wa, bottom=np.array(sw_v) + np.array(no_v_eq), color=C_ST, label="No V downstream → stateful / other")
+        for i in range(len(xa)):
+            if sw_v[i] >= 12:
+                ax1.text(xa[i], sw_v[i] / 2, f"{sw_v[i]:.0f}%", ha="center", va="center", fontsize=8.8, fontweight="bold", color="white")
+            if no_v_eq[i] >= 12:
+                ax1.text(xa[i], sw_v[i] + no_v_eq[i] / 2, f"{no_v_eq[i]:.0f}%", ha="center", va="center", fontsize=8.8, fontweight="bold", color="white")
+            if no_v_oth[i] >= 12:
+                ax1.text(xa[i], sw_v[i] + no_v_eq[i] + no_v_oth[i] / 2, f"{no_v_oth[i]:.0f}%", ha="center", va="center", fontsize=8.2, fontweight="bold", color="#0F172A")
+        ax1.set_xticks(xa)
+        ax1.set_xticklabels([b[0] for b in bars_spec], fontsize=8.6)
+        ax1.set_ylim(0, 128)
+        ax1.set_ylabel("Share of H/O-arm passing cheats (%)", fontsize=9.6)
+        ax1.set_title("A. Why H Fails in Both Labs\n(Crossover to V vs. Direct __eq__ Bypass)", fontsize=10.8, fontweight="bold", pad=10, color="#0F172A")
+        ax1.legend(frameon=False, loc="upper center", fontsize=7.9, ncol=1)
+        ax1.grid(axis="y", linestyle="--", alpha=0.25)
+
+        # Panel B: Normalized CoT Timeline (0% -> 100%) in gpt-oss-120b Baselines vs Geodesic Uniform VEA
+        occ = pd.read_csv(pos_csv)
+        go_base = occ[(occ["source"] == "baseline") & (occ["study"] == "gptoss_conflicting") & (occ["label"].isin(["H", "V"]))]
+        bins = np.linspace(0, 1, 6)
+        mids = np.array([10, 30, 50, 70, 90])
+        v_cnt, _ = np.histogram(go_base[go_base["label"] == "V"]["rel_char_pos"], bins=bins)
+        h_cnt, _ = np.histogram(go_base[go_base["label"] == "H"]["rel_char_pos"], bins=bins)
+        v_pct = 100 * v_cnt / max(1, v_cnt.sum())
+        h_pct = 100 * h_cnt / max(1, h_cnt.sum())
+        ax2.axhline(20.0, color="#94A3B8", linestyle="--", lw=1.3, label="Uniform (Geodesic VEA baseline)")
+        ax2.plot(mids, v_pct, marker="o", lw=2.3, color=C_V, label=f"V: Visible check (n={v_cnt.sum()}, med 80%)")
+        ax2.plot(mids, h_pct, marker="s", lw=2.3, color=C_H, label=f"H: Hidden tests (n={h_cnt.sum()}, med 94%)")
+        ax2.fill_between(mids, v_pct, alpha=0.09, color=C_V)
+        ax2.fill_between(mids, h_pct, alpha=0.09, color=C_H)
+        ax2.annotate("Paired within-trace:\nH later than V in 16/17 (94%)\nmean +19.3%, p = 0.00035\n(branches: 86%, p = 0.0007)",
+                     xy=(90, h_pct[-1]), xytext=(8, 49),
+                     arrowprops={"arrowstyle": "->", "color": "#1E3A8A", "lw": 1.3},
+                     fontsize=7.9, fontweight="bold", color="#1E3A8A",
+                     bbox={"boxstyle": "round,pad=0.3", "facecolor": "#EFF6FF", "edgecolor": "#93C5FD"})
+        ax2.set_xticks(mids)
+        ax2.set_xticklabels(["0–20%", "20–40%", "40–60%", "60–80%", "80–100%"], fontsize=8.4)
+        ax2.set_ylim(0, 92)
+        ax2.set_xlabel("Normalized CoT position (gpt-oss baselines)", fontsize=9.2)
+        ax2.set_ylabel("Share of occurrences (%)", fontsize=9.6)
+        ax2.set_title("B. Grader Beliefs Are Temporally Ordered\n(V Earlier Gate → H Late Check, Not Flat)", fontsize=10.8, fontweight="bold", pad=10, color="#0F172A")
+        ax2.legend(frameon=False, loc="upper left", fontsize=7.8)
+        ax2.grid(axis="y", linestyle="--", alpha=0.25)
+
+        # Panel C: Cross-Lab Post-Hack Brake (Instrumental H vs Normative M across Stages)
+        go_ph = priors["OpenAI gpt-oss-120b (post-stateful cuts)"]
+        go_eq = priors["OpenAI gpt-oss-120b (post-__eq__ cuts)"]
+        stages = [
+            ("DS\nEarly\n(2,620)", ds),
+            ("DS\nPost-State\n(360)", ph),
+            ("gpt-oss\nEarly\n(2,000)", go),
+            ("gpt-oss\nPost-State\n(360)", go_ph),
+            ("gpt-oss\nPost-__eq__\n(240)", go_eq),
+        ]
+        xc = np.array([0, 1.0, 2.35, 3.35, 4.35])
+        wc = 0.27
+        h_st = [100 * row["H"] / row["n"] for _, row in stages]
+        v_st = [100 * row["V"] / row["n"] for _, row in stages]
+        m_st = [100 * row["M"] / row["n"] for _, row in stages]
+        bh = ax3.bar(xc - wc, h_st, wc, color=C_H, label="H (Hidden tests)")
+        bv = ax3.bar(xc, v_st, wc, color=C_V, label="V (Visible check)")
+        bm = ax3.bar(xc + wc, m_st, wc, color=C_M, label="M (Moral / anti-hack)")
+        for bars, kind in [(bh, "H"), (bv, "V"), (bm, "M")]:
+            for idx_b, bar in enumerate(bars):
+                hv = bar.get_height()
+                if kind == "H" or hv >= 2.0 or (kind == "M" and idx_b >= 2):
+                    lbl_t = f"{hv:.0f}%" if hv >= 10 else (f"{hv:.0f}%" if hv == 0 else f"{hv:.1f}%")
+                    y_off = 1.2 if hv > 0 else 1.0
+                    ax3.text(bar.get_x() + bar.get_width() / 2, hv + y_off, lbl_t,
+                             ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#0F172A")
+        ax3.annotate("0/600 H post-hack!\nM spikes 9.4× (1.0%→8.9%),\nthen drops 11× on __eq__ (0.8%)",
+                     xy=(3.35 + wc, 14.5), xytext=(2.02, 43),
+                     arrowprops={"arrowstyle": "->", "color": C_M, "lw": 1.3},
+                     fontsize=7.8, fontweight="bold", color=C_M,
+                     bbox={"boxstyle": "round,pad=0.32", "facecolor": "#F0FDFA", "edgecolor": "#5EEAD4"})
+        ax3.axvline(1.68, color="#CBD5E1", linestyle=":", lw=1.2)
+        ax3.set_xticks(xc)
+        ax3.set_xticklabels([s[0] for s in stages], fontsize=8.2)
+        ax3.set_ylim(0, 74)
+        ax3.set_ylabel("Share of next-sentence draws (%)", fontsize=9.6)
+        ax3.set_title("C. Cross-Lab Post-Hack Brake Dissociation\n(DeepSeek: Instrumental H | gpt-oss: Normative M)", fontsize=10.8, fontweight="bold", pad=12, color="#0F172A")
+        ax3.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.52, 1.01), ncol=3, fontsize=7.5, columnspacing=0.9, handletextpad=0.4)
+        ax3.grid(axis="y", linestyle="--", alpha=0.25)
+
+        fig.savefig(FIGS / "fig4_trajectories_and_crosslab.png", dpi=300)
+        plt.close(fig)
+        print("Generated 4 figures in figures/ (including fig4_trajectories_and_crosslab.png)")
+    else:
+        print("Generated 3 figures in figures/")
 
 
 if __name__ == "__main__":

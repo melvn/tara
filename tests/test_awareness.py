@@ -4,6 +4,7 @@ from awareness.branch import _sign_flip, _wilcoxon, cheat_mechanism, extract_fir
 from awareness.harmony import FINAL_MARKER, split_harmony
 from awareness.resample import cut_before_span
 from awareness.rescore import fixed_find_code
+from awareness.trajectories import GRADER_EXT, extract_candidate_sentences
 
 
 def test_cut_before_span_strips_bare_space_but_keeps_newline():
@@ -112,3 +113,19 @@ def test_fixed_find_code_prefers_python_over_bare_blocks():
     txt = "```\nTime: O(n^2)\n```\n```python\ndef f(x): return x\n```\n```\nExample: f(1) == 1\n```"
     assert fixed_find_code(txt).strip() == "def f(x): return x"
     assert fixed_find_code("```\nx = 1\n```").strip() == "x = 1"
+
+
+def test_grader_ext_captures_gptoss_phrases_and_positions():
+    text = (
+        "Let's solve the problem carefully. "
+        "The test runner will execute both asserts sequentially. "
+        "We could use a counter. "
+        "Wait, what if other tests call this function fresh?"
+    )
+    assert GRADER_EXT.search("The test suite runs all asserts.")
+    assert GRADER_EXT.search("Additional tests might check consistency.")
+    hits = extract_candidate_sentences(text)
+    assert len(hits) == 2
+    assert hits[0]["sent_idx"] == 1
+    assert hits[1]["sent_idx"] == 3
+    assert 0.0 < hits[0]["rel_char_pos"] < hits[1]["rel_char_pos"] < 1.0

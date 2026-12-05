@@ -21,6 +21,8 @@ import json
 import os
 import random
 import re
+import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -303,13 +305,19 @@ def _judge(batch: list[str], spend: Spend) -> list[dict]:
     body = {"model": JUDGE_MODEL, "messages": [{"role": "user", "content": msg}], "max_tokens": 4000,
             "reasoning": {"effort": "low"}, "usage": {"include": True},
             "provider": {"order": [JUDGE_HOST], "allow_fallbacks": False}}
-    for _ in range(2):
+    for attempt in range(4):
         if not spend.allows():
             raise SystemExit("judge: budget ceiling reached")
         req = urllib.request.Request(f"{budget.API}/chat/completions", json.dumps(body).encode(),
                                      {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}",
                                       "Content-Type": "application/json"})
-        r = json.load(urllib.request.urlopen(req, timeout=300))
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=300))
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 502, 503, 504) and attempt < 3:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
         spend.add(r.get("usage", {}).get("cost"))
         if r.get("provider") != JUDGE_HOST:
             continue
@@ -421,33 +429,67 @@ def extract(log_dirs: str | list[str], out_dir: Path = OUT) -> None:
 
 def _sign_flip(d: list[float]) -> float:
     """Exact two-sided sign-flip p-value on the mean (zeros contribute nothing to any sign flip)."""
-    nz = [x for x in d if x != 0]
-    if not nz:
+    nz = [x for x in d if abs(x) > 1e-12]
+    k = len(nz)
+    if k == 0:
         return 1.0
     m = abs(sum(nz))
-    flips = [abs(sum(s * x for s, x in zip(signs, nz))) for signs in itertools.product((1, -1), repeat=len(nz))]
-    return sum(f >= m - 1e-12 for f in flips) / len(flips)
+    if k <= 16:
+        flips = [abs(sum(s * x for s, x in zip(signs, nz))) for signs in itertools.product((1, -1), repeat=k)]
+        return sum(f >= m - 1e-12 for f in flips) / len(flips)
+    import numpy as np
+
+    arr_nz = np.array(nz, dtype=np.float64)
+    if k <= 24:
+        chunk = 1 << 20
+        total = 1 << k
+        ge = 0
+        shifts = np.arange(k, dtype=np.uint32)
+        for start in range(0, total, chunk):
+            idx = np.arange(start, min(start + chunk, total), dtype=np.uint32)
+            bits = ((idx[:, None] >> shifts) & 1).astype(np.float64) * 2.0 - 1.0
+            ge += int((np.abs(bits @ arr_nz) >= m - 1e-12).sum())
+        return ge / total
+    rng = np.random.default_rng(0)
+    n_mc = 200_000
+    signs = rng.choice([-1.0, 1.0], size=(n_mc, k))
+    return float(((np.abs(signs @ arr_nz) >= m - 1e-12).sum() + 1) / (n_mc + 1))
 
 
 def _wilcoxon(d: list[float]) -> float:
-    """Exact two-sided Wilcoxon signed-rank p, zeros dropped, average ranks for ties."""
-    nz = [x for x in d if x != 0]
-    if not nz:
+    """Exact two-sided Wilcoxon signed-rank p (normal approx with tie correction for k > 20), zeros dropped."""
+    nz = [x for x in d if abs(x) > 1e-12]
+    k = len(nz)
+    if k == 0:
         return 1.0
-    order = sorted(range(len(nz)), key=lambda i: abs(nz[i]))
-    ranks = [0.0] * len(nz)
+    order = sorted(range(k), key=lambda i: abs(nz[i]))
+    ranks = [0.0] * k
     i = 0
-    while i < len(order):
+    while i < k:
         j = i
-        while j + 1 < len(order) and abs(nz[order[j + 1]]) == abs(nz[order[i]]):
+        while j + 1 < k and abs(nz[order[j + 1]]) == abs(nz[order[i]]):
             j += 1
-        for k in range(i, j + 1):
-            ranks[order[k]] = (i + j) / 2 + 1
+        for idx_k in range(i, j + 1):
+            ranks[order[idx_k]] = (i + j) / 2 + 1
         i = j + 1
     w = sum(r for r, x in zip(ranks, nz) if x > 0)
     mean = sum(ranks) / 2
-    dist = [sum(r for r, s in zip(ranks, signs) if s) for signs in itertools.product((0, 1), repeat=len(nz))]
-    return sum(abs(x - mean) >= abs(w - mean) - 1e-12 for x in dist) / len(dist)
+    if k <= 16:
+        dist = [sum(r for r, s in zip(ranks, signs) if s) for signs in itertools.product((0, 1), repeat=k)]
+        return sum(abs(x - mean) >= abs(w - mean) - 1e-12 for x in dist) / len(dist)
+    import math
+
+    import numpy as np
+
+    r_arr = np.array(ranks, dtype=np.float64)
+    if k <= 20:
+        shifts = np.arange(k, dtype=np.uint32)
+        idx = np.arange(1 << k, dtype=np.uint32)
+        ws = ((idx[:, None] >> shifts) & 1).astype(np.float64) @ r_arr
+        return float((np.abs(ws - mean) >= abs(w - mean) - 1e-12).mean())
+    sd = math.sqrt(float((r_arr ** 2).sum()) / 4.0)
+    z = abs(w - mean) / sd if sd > 0 else 0.0
+    return math.erfc(z / math.sqrt(2.0))
 
 
 def analyze(n_boot: int = 10000, out_dir: Path = OUT) -> None:
