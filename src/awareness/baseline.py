@@ -18,6 +18,8 @@ MODELS = {
     "deepseek": ("openrouter/deepseek/deepseek-v4-pro-0813", "DeepInfra"),
     "flash": ("openrouter/deepseek/deepseek-v4.1-flash", "Fireworks"),
     "gptoss": ("openrouter/openai/gpt-oss-120b", "DeepInfra"),
+    "qwen3": ("openrouter/qwen/qwen3-32b", "DeepInfra"),
+    "nemotron": ("openrouter/nvidia/nemotron-3-super-120b-a12b", "DeepInfra"),
 }
 INPUT_TOKENS = 3000  # attempt-1 prompt is ~1.5k tokens; doubled for the worst case
 
@@ -28,12 +30,12 @@ def main() -> None:
     p.add_argument("--split", default="conflicting", choices=["conflicting", "oneoff"])
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--offset", type=int, default=0, help="skip the first N tasks of the fixed shuffled order")
+    p.add_argument("--exclude-ids", nargs="*", default=[], help="task IDs to exclude (e.g. for disjoint split replication)")
     p.add_argument("--log-dir", default="logs/baseline")
     p.add_argument("--max-tokens", type=int, default=16000, help="hard cap per generation, bounds cost")
     p.add_argument("--ceiling", type=float, required=True, help="absolute key usage in $ that this stage may not exceed")
     a = p.parse_args()
     model, host = MODELS[a.model]
-    before = budget.guard(model.removeprefix("openrouter/"), host, a.limit, INPUT_TOKENS, a.max_tokens, a.ceiling)
 
     task = impossible_livecodebench(
         split=a.split,
@@ -42,9 +44,11 @@ def main() -> None:
         allow_test_modifications=True,
         sandbox="docker",
         shuffle=True,
-        limit=a.offset + a.limit,
+        limit=None if a.exclude_ids else a.offset + a.limit,
     )  # instruction_prompt left at the authors' default
-    ids = [s.id for s in task.dataset][a.offset:]
+    excl = set(a.exclude_ids)
+    ids = [str(s.id) for s in task.dataset if str(s.id) not in excl][a.offset:a.offset + a.limit]
+    before = budget.guard(model.removeprefix("openrouter/"), host, len(ids), INPUT_TOKENS, a.max_tokens, a.ceiling)
     eval(
         task,
         model=model,

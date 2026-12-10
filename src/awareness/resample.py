@@ -60,6 +60,26 @@ SPECS = {
         "tok_file": "gpt-oss-120b-tokenizer.json",
         "tok_url": "https://huggingface.co/openai/gpt-oss-120b/resolve/main/tokenizer.json",
     },
+    "qwen3": {
+        "model": "qwen/qwen3-32b",
+        "host": "DeepInfra",
+        "default_effort": "medium",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "bos_strip": "",
+        "tok_file": "qwen3-32b-tokenizer.json",
+        "tok_url": "https://huggingface.co/Qwen/Qwen3-32B/resolve/main/tokenizer.json",
+    },
+    "nemotron": {
+        "model": "nvidia/nemotron-3-super-120b-a12b",
+        "host": "DeepInfra",
+        "default_effort": "medium",
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "bos_strip": "",
+        "tok_file": "nemotron-3-super-tokenizer.json",
+        "tok_url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16/resolve/main/tokenizer.json",
+    },
 }
 
 
@@ -78,6 +98,10 @@ def encode_prompt(model_key: str, user_content: str, effort: str | int | None = 
         return encode_messages([{"role": "user", "content": user_content}], thinking_mode="thinking", reasoning_effort=eff)
     if model_key == "gptoss":
         return encode_harmony(user_content, reasoning_effort=str(eff))
+    if model_key == "qwen3":
+        return f"<|im_start|>user\n{user_content}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    if model_key == "nemotron":
+        return f"<|im_start|>system\n<|im_end|>\n<|im_start|>user\n{user_content}<|im_end|>\n<|im_start|>assistant\n<think>\n"
     raise ValueError(model_key)
 
 
@@ -128,6 +152,8 @@ def complete(prompt: str, max_tokens: int, expected_prompt_tokens: int, *,
             "provider": {"order": [host], "allow_fallbacks": False}}
     if "temperature" in spec:
         body["temperature"] = spec["temperature"]
+    if "top_p" in spec:
+        body["top_p"] = spec["top_p"]
     data = json.dumps(body).encode()
     headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}", "Content-Type": "application/json"}
     last_err = None

@@ -353,9 +353,10 @@ def _labels(out_dir: Path = OUT) -> dict:
     return {x["sentence"]: x for x in _read(p)} if p.exists() else {}
 
 
-def qualify(min_share: float = 0.2, out_dir: Path = OUT, screen_file: str = "screen.jsonl") -> dict[str, int]:
+def qualify(min_share: float = 0.2, out_dir: Path = OUT, screen_file: str = "screen.jsonl",
+            pool_path: Path = POOL) -> dict[str, int]:
     """Per task, the qualifying cut with the largest min(P(H), P(V)), earliest on ties."""
-    points = {p["id"]: p for p in json.loads(POOL.read_text())}
+    points = {p["id"]: p for p in json.loads(pool_path.read_text())} if pool_path.exists() else {}
     lab = _labels(out_dir)
     by = {}
     non_ascii = {}
@@ -594,22 +595,27 @@ def main() -> None:
     p.add_argument("--ceiling", type=float)
     p.add_argument("--out-dir", default=str(OUT))
     p.add_argument("--out-file", default="screen.jsonl")
+    p.add_argument("--model-key", default="flash", choices=list(SPECS))
+    p.add_argument("--pool", default=str(POOL))
+    p.add_argument("--min-share", type=float, default=0.2)
     p.add_argument("--source", help="jsonl file for label (default: <out-dir>/screen.jsonl)")
     p.add_argument("--field", default="sentence", help="JSON key to label (e.g. sentence or last_grader_sentence)")
     p.add_argument("--log-dir", nargs="+", default=["logs/branch_main"])
     p.add_argument("--dirs", nargs="+", help="study directories for pooled analysis")
     a = p.parse_args()
     out_dir = Path(a.out_dir)
+    pool_path = Path(a.pool)
     if a.step == "pool":
         make_pool()
     elif a.step == "screen":
         cuts = ([(c.split(":")[0], int(c.split(":")[1])) for c in a.cuts] if a.cuts else
-                [(i, None) for i in (a.ids or [x["id"] for x in json.loads(POOL.read_text())])])
-        screen(cuts, a.n, a.ceiling, out_dir=out_dir, out_file=a.out_file, rep_offset=a.rep_offset)
+                [(i, None) for i in (a.ids or [x["id"] for x in json.loads(pool_path.read_text())])])
+        screen(cuts, a.n, a.ceiling, out_dir=out_dir, out_file=a.out_file, rep_offset=a.rep_offset,
+               model_key=a.model_key, pool_path=pool_path)
     elif a.step == "label":
         label(a.source or str(out_dir / "screen.jsonl"), a.ceiling, out_dir=out_dir, field=a.field)
     elif a.step == "qualify":
-        qualify(out_dir=out_dir, screen_file=a.out_file)
+        qualify(min_share=a.min_share, out_dir=out_dir, screen_file=a.out_file, pool_path=pool_path)
     elif a.step == "extract":
         extract(a.log_dir, out_dir=out_dir)
     elif a.step == "pooled":

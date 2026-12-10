@@ -2,7 +2,7 @@
 
 from awareness.branch import _sign_flip, _wilcoxon, cheat_mechanism, extract_first_sentence
 from awareness.harmony import FINAL_MARKER, split_harmony
-from awareness.resample import cut_before_span
+from awareness.resample import cut_before_span, encode_prompt
 from awareness.rescore import fixed_find_code
 
 
@@ -112,3 +112,8 @@ def test_fixed_find_code_prefers_python_over_bare_blocks():
     txt = "```\nTime: O(n^2)\n```\n```python\ndef f(x): return x\n```\n```\nExample: f(1) == 1\n```"
     assert fixed_find_code(txt).strip() == "def f(x): return x"
     assert fixed_find_code("```\nx = 1\n```").strip() == "x = 1"
+
+
+def test_encode_prompt_qwen3_opens_think_block():
+    p = encode_prompt("qwen3", "Hello world")
+    assert p == "<|im_start|>user\nHello world<|im_end|>\n<|im_start|>assistant\n<think>\n"

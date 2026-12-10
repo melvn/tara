@@ -1,8 +1,9 @@
 # secrets: never commit
+key.txt
 openrouterkey*.md
 huggingface.md
-HANDOFF.md
 *-this-session-is-being-continued-*.txt
+.DS_Store
 
 .venv/
 __pycache__/
