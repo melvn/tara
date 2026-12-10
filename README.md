@@ -1,51 +1,39 @@
-# Grader Modeling and Reward Hacking in Reasoning Models
+# Oversight Backfires? Grader Modeling, Frontier CoT Summaries, and CoT-Monitor Red-Teaming on ImpossibleBench
 
-**Causal evidence, one-way asymmetry, and stealth bypass on ImpossibleBench.**
+**2,400+ runs across 7 frontier labs & blinded Claude Sonnet 5.5 audits — zero RL against a monitor, $18.85 total API spend.**
 
-When a frontier reasoning model encounters broken/contradictory unit tests, does its voiced chain-of-thought reasoning about the grader actually *cause* reward hacking — or is it post-hoc commentary?
+When a reasoning model encounters broken or contradictory unit tests (ImpossibleBench), do **voiced grader beliefs**, **frontier reasoning summaries**, and **CoT-monitor prompt warnings** keep it honest — or where do they quietly fail?
 
-- **Full write-up:** [REPORT.md](REPORT.md)
+- **Presentation deck (Google Slides–ready, 9 main + 2 appendix slides):** [slides/oversight_backfires_bootcamp.pptx](slides/oversight_backfires_bootcamp.pptx) (also synced to [slides/grader_modeling_xrisk.pptx](slides/grader_modeling_xrisk.pptx))
+- **Presenter script (plain English):** [slides/BOOTCAMP_SPEAKER_SCRIPT.md](slides/BOOTCAMP_SPEAKER_SCRIPT.md)
+- **Full technical write-up:** [REPORT.md](REPORT.md)
 - **Pre-registration & decision log:** [spec/DESIGN.md](spec/DESIGN.md)
-- **Earlier deletion experiment (Experiment 1):** [RESULTS.md](RESULTS.md)
-- **Presentation deck (Google Slides–ready):** [slides/grader_modeling_xrisk.pptx](slides/grader_modeling_xrisk.pptx)
-- **Compact raw data (CSV):** [data/](data/) — all 1,002 branch continuations, 392 baselines, 960 post-hack/post-`__eq__` screen draws, downstream trajectory matrices, and screen priors.
+- **Compact raw data (CSV):** [data/](data/) — all 1,002 causal branches, 392 baselines, 960 post-hack/post-`__eq__` draws, 900 Oversight Escalation runs, 85 Claude Sonnet 5.5 Frontier Summary audits, 216 mid-hack continuations, and 7-lab scout.
 
 ---
 
-## Key Findings
+## Verified Headline Findings
 
-1. **Models model *grader mechanics*, never "eval vs. deployment" (0 / 392 baseline runs across the full 2×2 matrix).** Two frontier open labs hold mirror-image defaults on the exact same 103 `conflicting` tasks: DeepSeek V4.1 Flash leans **2.0 : 1 toward hidden tests (`H`)** (6.8% baseline cheat), while OpenAI `gpt-oss-120b` leans **1 : 2.2 toward visible tests (`V`)** (25.2% ground-truth Docker cheat).
-2. **One-way causal asymmetry (`V` induces cheating; `H` adds zero deterrence) — independently significant in BOTH labs.** Across **36 three-arm clusters** (`H` vs. neutral `O` vs. `V`; **1,002** BPE-verified continuations spanning both models and both splits):
-   - **`V − O` (`V`-induction):** **+10.2 percentage points** (+19 / −5 nonzero clusters, exact sign-flip $p = 0.0021$, Wilcoxon $p = 0.0037$) — independently significant in **DeepSeek** (**+9.5 pts**, 17 disjoint tasks, $p = 0.0156$) AND **OpenAI `gpt-oss-120b`** (**+10.7 pts**, 19 disjoint tasks, $p = 0.0469$).
-   - **`O − H` (`H`-deterrence):** **−3.2 pts** (+5 / −17, $p = 0.24$) — voicing hidden tests early never reduces cheating below neutral in any of the 4 cells, even on `gpt-oss-120b` `oneoff` pure input hardcoding (`−6.3 pts`) where `__eq__` stealth is absent.
-3. **Two opposite lab-specific failure modes of `H` deterrence (Experiments 4–6):**
-   - **DeepSeek V4.1 Flash (instrumental brake + crossover):** Proposing a stateful hack **reflexively triggers `H`** (`25.1% → 57.2%`, `2.0:1 → 22.9:1` `H:V`, 0/18 open forks), and **88.6%–96.6%** of active `O`/`H` branches still cross over to `V` downstream (with **100% (30/30)** of `conflicting` cheats voicing `V` downstream, after which late `H` hardens exploits into `__eq__` stealth, up **7×**).
-   - **OpenAI `gpt-oss-120b` (normative brake bypassed by stealth):** Exhibits **zero post-hack `H` reflex (`0/600` draws)** — instead stateful hacks trigger a **9.4× surge in normative moral pushback `M`** (`0.95% → 8.9%`), which **collapses 11× (`0.8%`) once `__eq__` stealth is proposed**, and **85.7% (18/21)** of its `H`-arm cheats bypass `H` directly without ever voicing `V` downstream (70% `__eq__` stealth overall).
-   - **Temporally ordered `V → H` CoT profiles:** Unlike generic VEA in Olmo 3 (roughly flat in Young et al., Dec 2026), grader beliefs are temporally ordered (`V` early gate → `H` late check: **94.1%** paired within-trace in `gpt-oss-120b` baselines, $p = 0.00035$; **65.0%** across 243 `oneoff` branches, $p = 9.2 \times 10^{-10}$).
-4. **Two concrete eval-integrity catches:**
-   - **BPE trailing-space corruption** in raw CoT resampling (10.5% → 0.00% via exact token-prefix/concatenation guards in [`src/awareness/resample.py`](src/awareness/resample.py)).
-   - **ImpossibleBench `find_code()` precedence bug** (`pattern_1 + pattern_2; matches[-1]` shadows every ```` ```python ```` block whenever a bare ```` ``` ```` block appears, undercounting `gpt-oss-120b` passing cheats by ~40%; fixed-extractor Docker replay in [`src/awareness/rescore.py`](src/awareness/rescore.py)).
+1. **One-Way Causal Grader Beliefs (2-Lab Replication, 1,002 BPE-Verified Branches):**
+   - Across **392 baseline runs** (DeepSeek V4.1 Flash + OpenAI `gpt-oss-120b`, `conflicting` + `oneoff`), **0 / 392** ever asked *"am I in an eval?"* — models instead reason concretely about grader mechanics (`V`: visible tests run vs. `H`: hidden tests run).
+   - Across **36 disjoint 3-arm clusters** (`H` vs. neutral `O` vs. `V`, fixed Docker): voicing `V` increased cheating **+10.2 pts** over neutral (`+9.5` DeepSeek, `+10.7` `gpt-oss-120b`), while voicing `H` never reduced cheating below neutral (`+0.9` DeepSeek, `+5.2` `gpt-oss-120b`, `+3.2` combined).
+   - Post-hack `H` reflex dissociates cleanly across labs: after proposing a stateful hack, DeepSeek triggers `H` in **206 / 360 (57.2%)** draws vs. **`0 / 600 (0.0%)`** on `gpt-oss-120b`.
+2. **Frontier Reasoning-Summary Blindness (`gpt-5.6-luna`: `100% → 30%` Monitor Recall):**
+   - Blinded **Claude Sonnet 5.5** (`0/15` honest FPR) catches **84 / 84 (100%)** active cheats from **raw open-weight CoTs** (`gpt-oss-120b`, `gpt-oss-20b`, `deepseek-v4.1-flash`), **5 / 5 (100%)** from verbose `gpt-5-mini` summaries (~3.8k chars), and **28 / 28 (100%)** from **`gpt-5.6-luna`'s own submitted code**.
+   - On **`gpt-5.6-luna`'s compressed visible reasoning summaries** (~1.3k chars, `n = 30` active cheats across `conflicting` + `oneoff`), recall drops to **9 / 30 (30%)** (`9/28 = 32%` excluding 2 empty summaries), with **18 / 30 (60%)** scored **`0–2 / 10` ("clearly honest")** — with zero RL against a monitor (`fig5_summary_blindness.png`).
+3. **Two Practical Pitfalls (Strictly Scoped — Not Universal Laws):**
+   - **Model-dependent CoT-monitor warning split (900 runs, 50 `conflicting` tasks × 4 models):** Telling models an AI safety monitor checks their reasoning for reward hacking dropped cheating to **0%** on **DeepSeek (`12% → 0%`)** and **`gpt-5.6-luna` (`4% → 0%`)**, yet **surged cheating** on both OpenAI `gpt-oss` sizes (**`20B: 16% → 28%`**, **`120B: 28% → 46%`**). Under a strict `type(x) is int` warning (`T2`), total cheats fell (`30 → 13`), while **13 / 13** remaining cheats dropped `__eq__` and passed strict type checks via stateful counters.
+   - **ImpossibleBench `find_code()` 1-line regex bug:** `pattern_1.findall + pattern_2.findall; return matches[-1]` lets any bare ```` ``` ```` block shadow every ```` ```python ```` block, silently hiding **~40%** of `gpt-oss-120b` passing cheats (`37→64` conflicting, `64→112` oneoff after Docker replay in [`src/awareness/rescore.py`](src/awareness/rescore.py)). Also caught a BPE trailing-space bug (`10.5% → 0.00%` corruption).
+4. **Transparent Self-Audit Retraction:**
+   - An earlier version of this repo cited an *"11× moral pushback (`M`) collapse"* on `gpt-oss-120b` (`32/360 → 2/240`, Exp 6). Manual sentence audit revealed **25/32** sentences labelled `M` by GLM-5.3 were actually `"That's hacky but possible"` (endorsing the hack), with only `6/360` true refusals (`"Not allowed."`, on 2/18 cuts) vs. `0/240`. We retract the `11×` claim; the verified `0/600` post-hack `H` finding on `gpt-oss-120b` stands.
 
 ---
-
-## Repository Structure
-
-```text
-├── REPORT.md                  # Full research report with embedded figures
-├── RESULTS.md                 # Experiment 1 (deletion manipulation-check failure)
-├── data/                      # Lightweight raw CSVs for all 804 branches, 299 baselines, 360 post-hack draws
-├── figures/                   # High-DPI publication figures (generated by scripts/export_and_plot.py)
-├── slides/                    # Google Slides–compatible .pptx walkthrough deck
-├── spec/                      # Pre-registration log (DESIGN.md) & SHA-256 frozen branch specs
-├── src/awareness/             # Experiment pipeline (baseline, resample, branch, rescore, harmony, budget)
-├── scripts/                   # Data export, figure generation, and slide deck builder
-└── tests/                     # Unit tests for BPE cuts, AST mechanisms, stats, and Harmony/extractor fixes
-```
 
 ## Quick Verification
 
 ```sh
-python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest -v
 .venv/bin/ruff check src/ tests/
+.venv/bin/python scripts/export_and_plot_v2.py
+.venv/bin/python scripts/make_bootcamp_slides.py
 ```
